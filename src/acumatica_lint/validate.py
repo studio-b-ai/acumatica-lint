@@ -36,6 +36,7 @@ Every hard-fail check ships an escape-hatch comment marker for audited exception
     -- REVIEWED: schema-safe       → suppress validate_plugin_sql_column_refs
 """
 
+import contextlib
 import io
 import json
 import os
@@ -635,12 +636,23 @@ def lint(
     Returns:
         A list of :class:`Finding` objects.  Empty list means no issues.
     """
-    # Clear this thread's findings buffers and suppress print.
+    # Clear this thread's findings buffers, suppress error()/warn()/ok() print
+    # output, AND redirect sys.stdout so that any direct print() calls inside
+    # semantic_checks.py (banner lines, per-check [OK]/[WARN] lines) cannot
+    # corrupt the caller's stdout.
     _tls_errors().clear()
     _tls_warnings().clear()
     _tls.suppress_print = True
     try:
-        validate(path, strict=strict, no_semantic=no_semantic, isv_prefix=isv_prefix)
+        with contextlib.redirect_stdout(io.StringIO()):
+            validate(path, strict=strict, no_semantic=no_semantic, isv_prefix=isv_prefix)
+            # P2 fix: mirror the destructive-SQL pass that main() runs after
+            # validate() so JSON/library callers see the same full finding set.
+            try:
+                tree = ET.parse(path)
+                detect_destructive_sql(tree.getroot())
+            except ET.ParseError:
+                pass  # parse error already captured by validate() above
     finally:
         _tls.suppress_print = False
 

@@ -261,3 +261,67 @@ def test_lint_concurrency_independent_buffers(tmp_path):
     # Broken run must have errors
     broken_errors = [f for f in results["broken"] if f.severity == "error"]
     assert len(broken_errors) >= 1, f"Broken run got no errors: {results['broken']}"
+
+
+# ---------------------------------------------------------------------------
+# 10. P1 regression: --json without --no-semantic must still emit clean JSON
+#     (semantic_checks.py direct print() calls must not corrupt stdout)
+# ---------------------------------------------------------------------------
+
+def test_cli_json_semantic_enabled_stdout_clean(tmp_path):
+    """--json on a file with no semantic findings must produce valid JSON even
+    when --no-semantic is NOT passed (i.e., semantic checks run, which have
+    their own print() calls in semantic_checks.py)."""
+    p = _write(tmp_path, "project.xml", _CLEAN_XML)
+    result = subprocess.run(
+        # Intentionally omit --no-semantic so run_semantic_checks() fires
+        [sys.executable, "-m", "acumatica_lint", "--json", str(p)],
+        capture_output=True,
+        text=True,
+    )
+    # stdout must be valid JSON regardless of semantic-check banner output
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        pytest.fail(
+            f"--json stdout was not valid JSON (semantic prints leaked): {exc}\n"
+            f"stdout was: {result.stdout!r}"
+        )
+    assert isinstance(data, list), f"Expected JSON array, got {type(data)}"
+    # No ANSI codes
+    assert "\033[" not in result.stdout, "ANSI codes must not appear in --json output"
+
+
+# ---------------------------------------------------------------------------
+# 11. P2 regression: destructive SQL warnings surface in lint() output
+# ---------------------------------------------------------------------------
+
+_DESTRUCTIVE_SQL_XML = textwrap.dedent("""\
+    <?xml version="1.0" encoding="UTF-8"?>
+    <Customization level="0" product-version="24.208">
+      <Sql Name="DangerousMigration">
+        <CDATA><![CDATA[
+            DROP TABLE IF EXISTS dbo.MyLegacyTable;
+        ]]></CDATA>
+      </Sql>
+    </Customization>
+""")
+
+
+def test_lint_includes_destructive_sql_warnings(tmp_path):
+    """lint() must include destructive-SQL warnings (DROP/TRUNCATE/DELETE FROM)
+    that the legacy CLI emits via the post-validate detect_destructive_sql() pass.
+    Previously these were missing from lint() output (P2 codex finding)."""
+    p = _write(tmp_path, "project.xml", _DESTRUCTIVE_SQL_XML)
+    findings = lint(str(p), no_semantic=True)
+    warn_msgs = [f.message for f in findings if f.severity == "warning"]
+    # At least one warning must mention the destructive operation
+    destructive_keywords = {"DROP", "TRUNCATE", "DELETE", "destructive", "Destructive"}
+    matched = [
+        m for m in warn_msgs
+        if any(kw.lower() in m.lower() for kw in destructive_keywords)
+    ]
+    assert matched, (
+        f"Expected a destructive-SQL warning in lint() output.\n"
+        f"All warnings: {warn_msgs}"
+    )
