@@ -36,8 +36,6 @@ Every hard-fail check ships an escape-hatch comment marker for audited exception
     -- REVIEWED: schema-safe       → suppress validate_plugin_sql_column_refs
 """
 
-import contextlib
-import io
 import json
 import os
 import re
@@ -166,7 +164,13 @@ def ok(msg: str):
         print(f"{GREEN}[OK]{RESET}    {msg}")
 
 
-def validate(path: str, strict: bool = False, no_semantic: bool = False, isv_prefix: str = ""):
+def validate(
+    path: str,
+    strict: bool = False,
+    no_semantic: bool = False,
+    isv_prefix: str = "",
+    _suppress_print: bool = False,
+):
     """Validate an Acumatica customization project.xml file.
 
     Args:
@@ -176,6 +180,8 @@ def validate(path: str, strict: bool = False, no_semantic: bool = False, isv_pre
         no_semantic: Skip the DAC/SQL cross-reference semantic checks.
         isv_prefix: If non-empty, enforce that every Graph ClassName starts
             with this prefix. Used for ISV certification builds (e.g. "AO").
+        _suppress_print: Internal flag — when True, suppress all print output
+            including semantic_checks.py banner/result lines. Used by lint().
     """
 
     file_path = Path(path)
@@ -598,6 +604,7 @@ def validate(path: str, strict: bool = False, no_semantic: bool = False, isv_pre
             strict=strict,
             also_publish=also_publish,
             manifest_path=manifest_path,
+            suppress_print=_suppress_print,
         )
         errors.extend(sem_errors)
         warnings.extend(sem_warnings)
@@ -636,23 +643,28 @@ def lint(
     Returns:
         A list of :class:`Finding` objects.  Empty list means no issues.
     """
-    # Clear this thread's findings buffers, suppress error()/warn()/ok() print
-    # output, AND redirect sys.stdout so that any direct print() calls inside
-    # semantic_checks.py (banner lines, per-check [OK]/[WARN] lines) cannot
-    # corrupt the caller's stdout.
+    # Clear this thread's findings buffers and suppress all print output.
+    # _suppress_print=True is passed through to validate() and on to
+    # run_semantic_checks() so no direct print() calls reach stdout — this is
+    # thread-safe (no process-wide redirection).
     _tls_errors().clear()
     _tls_warnings().clear()
     _tls.suppress_print = True
     try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            validate(path, strict=strict, no_semantic=no_semantic, isv_prefix=isv_prefix)
-            # P2 fix: mirror the destructive-SQL pass that main() runs after
-            # validate() so JSON/library callers see the same full finding set.
-            try:
-                tree = ET.parse(path)
-                detect_destructive_sql(tree.getroot())
-            except ET.ParseError:
-                pass  # parse error already captured by validate() above
+        validate(
+            path,
+            strict=strict,
+            no_semantic=no_semantic,
+            isv_prefix=isv_prefix,
+            _suppress_print=True,
+        )
+        # Mirror the destructive-SQL pass that main() runs after validate() so
+        # library/JSON callers see the complete finding set.
+        try:
+            tree = ET.parse(path)
+            detect_destructive_sql(tree.getroot())
+        except (ET.ParseError, OSError):
+            pass  # parse/file errors already captured by validate() above
     finally:
         _tls.suppress_print = False
 
@@ -3490,7 +3502,39 @@ def main():
 
     path = args[0]
 
-    # --json mode: use lint() which suppresses all print output, then emit JSON.
+    # --dll-source-only: isolate the DLL-source plugin checks (see
+    # AAR-2026-04-17). Debug aid; skips XML/Graph/semantic checks for a
+    # fast, focused run against src/{DllName}/**/*.cs.
+    if dll_source_only:
+        _tls_errors().clear()
+        _tls_warnings().clear()
+        if not json_output:
+            print(f"Scanning DLL sources for: {path}")
+            print("=" * 60)
+        _tls.suppress_print = json_output  # suppress prints in --json mode
+        try:
+            validate_dll_source_references(path, strict=strict)
+        finally:
+            _tls.suppress_print = False
+        if json_output:
+            dll_findings: list[Finding] = []
+            for msg in _tls_errors():
+                dll_findings.append(Finding(severity="error", message=msg))
+            for msg in _tls_warnings():
+                dll_findings.append(Finding(severity="warning", message=msg))
+            print(json.dumps([asdict(f) for f in dll_findings], indent=2))
+            sys.exit(1 if any(f.severity == "error" for f in dll_findings) else 0)
+        print("=" * 60)
+        if errors:
+            print(f"{RED}FAILED — {len(errors)} error(s), {len(warnings)} warning(s){RESET}")
+            sys.exit(1)
+        if warnings:
+            print(f"{YELLOW}PASSED with {len(warnings)} warning(s){RESET}")
+        else:
+            print(f"{GREEN}PASSED — no issues found{RESET}")
+        sys.exit(0)
+
+    # --json mode (non-dll-source): use lint() which suppresses all print output.
     if json_output:
         findings = lint(
             path,
@@ -3501,23 +3545,6 @@ def main():
         print(json.dumps([asdict(f) for f in findings], indent=2))
         has_errors = any(f.severity == "error" for f in findings)
         sys.exit(1 if has_errors else 0)
-
-    # --dll-source-only: isolate the DLL-source plugin checks (see
-    # AAR-2026-04-17). Debug aid; skips XML/Graph/semantic checks for a
-    # fast, focused run against src/{DllName}/**/*.cs.
-    if dll_source_only:
-        print(f"Scanning DLL sources for: {path}")
-        print("=" * 60)
-        validate_dll_source_references(path, strict=strict)
-        print("=" * 60)
-        if errors:
-            print(f"{RED}FAILED — {len(errors)} error(s), {len(warnings)} warning(s){RESET}")
-            sys.exit(1)
-        if warnings:
-            print(f"{YELLOW}PASSED with {len(warnings)} warning(s){RESET}")
-        else:
-            print(f"{GREEN}PASSED — no issues found{RESET}")
-        sys.exit(0)
 
     print(f"Validating: {path}")
     if isv_prefix:

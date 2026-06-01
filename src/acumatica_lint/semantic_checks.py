@@ -1336,6 +1336,7 @@ def run_semantic_checks(
     strict: bool = False,
     also_publish: Optional[list[str]] = None,
     manifest_path: Optional[str] = None,
+    suppress_print: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Run all semantic checks on a customization project.
 
@@ -1357,7 +1358,8 @@ def run_semantic_checks(
         all_errors.append(f"project.xml not found: {project_xml}")
         return all_errors, all_warnings
 
-    print(f"\n{CYAN}── Semantic Checks ──{RESET}")
+    if not suppress_print:
+        print(f"\n{CYAN}── Semantic Checks ──{RESET}")
 
     # Parse project and collect code
     try:
@@ -1394,14 +1396,16 @@ def run_semantic_checks(
                     all_warnings.append(
                         f"Could not parse manifest: {manifest_path}"
                     )
-        print(f"{YELLOW}[SKIP]{RESET}  No DAC fields or SQL columns found")
-        for e in all_errors:
-            print(f"{RED}[ERROR]{RESET} {e}")
-        for w in all_warnings:
-            print(f"{YELLOW}[WARN]{RESET}  {w}")
+        if not suppress_print:
+            print(f"{YELLOW}[SKIP]{RESET}  No DAC fields or SQL columns found")
+            for e in all_errors:
+                print(f"{RED}[ERROR]{RESET} {e}")
+            for w in all_warnings:
+                print(f"{YELLOW}[WARN]{RESET}  {w}")
         return all_errors, all_warnings
 
-    print(f"{GREEN}[OK]{RESET}    Parsed {len(fields)} DAC fields, {len(columns)} SQL columns")
+    if not suppress_print:
+        print(f"{GREEN}[OK]{RESET}    Parsed {len(fields)} DAC fields, {len(columns)} SQL columns")
 
     # ── Merge co-published project SQL columns ──
     # When projects are co-published, one project may create SQL columns that
@@ -1552,19 +1556,20 @@ def run_semantic_checks(
 
     # ── Print results ──
 
-    for e in all_errors:
-        print(f"{RED}[ERROR]{RESET} {e}")
-    for w in all_warnings:
-        print(f"{YELLOW}[WARN]{RESET}  {w}")
+    if not suppress_print:
+        for e in all_errors:
+            print(f"{RED}[ERROR]{RESET} {e}")
+        for w in all_warnings:
+            print(f"{YELLOW}[WARN]{RESET}  {w}")
 
-    if not all_errors and not all_warnings:
-        print(f"{GREEN}[OK]{RESET}    All semantic checks passed")
-    elif not all_errors:
-        print(f"{YELLOW}[OK]{RESET}    Semantic checks passed with {len(all_warnings)} warning(s)")
-    else:
-        print(
-            f"{RED}[FAIL]{RESET}  Semantic checks: "
-            f"{len(all_errors)} error(s), {len(all_warnings)} warning(s)"
-        )
+        if not all_errors and not all_warnings:
+            print(f"{GREEN}[OK]{RESET}    All semantic checks passed")
+        elif not all_errors:
+            print(f"{YELLOW}[OK]{RESET}    Semantic checks passed with {len(all_warnings)} warning(s)")
+        else:
+            print(
+                f"{RED}[FAIL]{RESET}  Semantic checks: "
+                f"{len(all_errors)} error(s), {len(all_warnings)} warning(s)"
+            )
 
     return all_errors, all_warnings
