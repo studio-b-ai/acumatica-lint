@@ -36,10 +36,13 @@ Every hard-fail check ships an escape-hatch comment marker for audited exception
     -- REVIEWED: schema-safe       → suppress validate_plugin_sql_column_refs
 """
 
+import json
 import os
 import re
 import sys
+import threading
 import xml.etree.ElementTree as ET
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 RED = "\033[91m"
@@ -47,25 +50,135 @@ YELLOW = "\033[93m"
 GREEN = "\033[92m"
 RESET = "\033[0m"
 
-errors = []
-warnings = []
+# ---------------------------------------------------------------------------
+# Finding — structured result type (public API)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Finding:
+    """A single lint finding (error or warning) from acumatica-lint.
+
+    Attributes:
+        severity: ``"error"`` for hard failures, ``"warning"`` for advisory.
+        message:  Human-readable description of the issue.
+        category: Optional validator category tag.  ``None`` when the
+                  emitting validator does not carry an explicit category.
+    """
+
+    severity: str  # "error" | "warning"
+    message: str
+    category: "str | None" = None
+
+
+# ---------------------------------------------------------------------------
+# Thread-local findings storage
+# ---------------------------------------------------------------------------
+# Internal state is stored per-thread so concurrent callers (e.g. an async
+# web service running multiple lint jobs) do not interfere.  The module-level
+# ``errors`` and ``warnings`` names are backward-compat proxies backed by the
+# current thread's storage — gi-lint's ``_v.errors.clear()`` /
+# ``list(_v.errors)`` contract is preserved without any lock.
+
+_tls = threading.local()
+
+
+def _tls_errors() -> list:
+    if not hasattr(_tls, "errors"):
+        _tls.errors = []
+    return _tls.errors
+
+
+def _tls_warnings() -> list:
+    if not hasattr(_tls, "warnings"):
+        _tls.warnings = []
+    return _tls.warnings
+
+
+def _tls_suppress_print() -> bool:
+    """Return True when print output should be suppressed (used by lint())."""
+    return getattr(_tls, "suppress_print", False)
+
+
+class _ThreadLocalList:
+    """A list-like proxy that delegates to a thread-local backing list.
+
+    Supports the operations used by this module and by gi-lint:
+    ``.clear()``, ``.append()``, ``.extend()``, ``len()``, ``list()``
+    (via ``__iter__``), ``bool()``, and ``__repr__``.
+    """
+
+    def __init__(self, getter):
+        # getter is a zero-arg callable returning the current thread's list
+        object.__setattr__(self, "_getter", getter)
+
+    def _list(self) -> list:
+        return object.__getattribute__(self, "_getter")()
+
+    def clear(self) -> None:
+        self._list().clear()
+
+    def append(self, item) -> None:
+        self._list().append(item)
+
+    def extend(self, items) -> None:
+        self._list().extend(items)
+
+    def __len__(self) -> int:
+        return len(self._list())
+
+    def __iter__(self):
+        return iter(self._list())
+
+    def __bool__(self) -> bool:
+        return bool(self._list())
+
+    def __repr__(self) -> str:
+        return repr(self._list())
+
+    def __getitem__(self, idx):
+        return self._list()[idx]
+
+    def __eq__(self, other):
+        if isinstance(other, _ThreadLocalList):
+            return self._list() == other._list()
+        return self._list() == other
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+
+# Module-level names that gi-lint (and users) access as ``_v.errors`` /
+# ``_v.warnings``.  These are real list-like objects, not descriptors, so
+# gi-lint's ``_v.errors.clear()`` / ``list(_v.errors)`` works unchanged.
+errors = _ThreadLocalList(_tls_errors)
+warnings = _ThreadLocalList(_tls_warnings)
 
 
 def error(msg: str):
-    errors.append(msg)
-    print(f"{RED}[ERROR]{RESET} {msg}")
+    _tls_errors().append(msg)
+    if not _tls_suppress_print():
+        print(f"{RED}[ERROR]{RESET} {msg}")
 
 
 def warn(msg: str):
-    warnings.append(msg)
-    print(f"{YELLOW}[WARN]{RESET}  {msg}")
+    _tls_warnings().append(msg)
+    if not _tls_suppress_print():
+        print(f"{YELLOW}[WARN]{RESET}  {msg}")
 
 
 def ok(msg: str):
-    print(f"{GREEN}[OK]{RESET}    {msg}")
+    if not _tls_suppress_print():
+        print(f"{GREEN}[OK]{RESET}    {msg}")
 
 
-def validate(path: str, strict: bool = False, no_semantic: bool = False, isv_prefix: str = ""):
+def validate(
+    path: str,
+    strict: bool = False,
+    no_semantic: bool = False,
+    isv_prefix: str = "",
+    _suppress_print: bool = False,
+):
     """Validate an Acumatica customization project.xml file.
 
     Args:
@@ -75,6 +188,8 @@ def validate(path: str, strict: bool = False, no_semantic: bool = False, isv_pre
         no_semantic: Skip the DAC/SQL cross-reference semantic checks.
         isv_prefix: If non-empty, enforce that every Graph ClassName starts
             with this prefix. Used for ISV certification builds (e.g. "AO").
+        _suppress_print: Internal flag — when True, suppress all print output
+            including semantic_checks.py banner/result lines. Used by lint().
     """
 
     file_path = Path(path)
@@ -497,11 +612,76 @@ def validate(path: str, strict: bool = False, no_semantic: bool = False, isv_pre
             strict=strict,
             also_publish=also_publish,
             manifest_path=manifest_path,
+            suppress_print=_suppress_print,
         )
         errors.extend(sem_errors)
         warnings.extend(sem_warnings)
 
     return len(errors) == 0
+
+
+# ---------------------------------------------------------------------------
+# Public library API — concurrency-safe, returns structured findings
+# ---------------------------------------------------------------------------
+
+
+def lint(
+    path: str,
+    *,
+    strict: bool = False,
+    no_semantic: bool = False,
+    isv_prefix: str = "",
+) -> "list[Finding]":
+    """Validate an Acumatica customization project.xml and return structured findings.
+
+    This is the concurrency-safe library entry point.  Unlike ``validate()``,
+    it:
+
+    * Suppresses all printed output — callers receive findings as data.
+    * Returns a ``list[Finding]`` instead of a ``bool``.
+    * Is safe to call from multiple threads simultaneously (each call uses
+      its own thread-local findings buffer).
+
+    Args:
+        path:        Path to the project.xml file to validate.
+        strict:      Enable stricter / best-practice checks.
+        no_semantic: Skip DAC/SQL cross-reference semantic checks.
+        isv_prefix:  Enforce ISV prefix on Graph ClassNames (e.g. ``"AO"``).
+
+    Returns:
+        A list of :class:`Finding` objects.  Empty list means no issues.
+    """
+    # Clear this thread's findings buffers and suppress all print output.
+    # _suppress_print=True is passed through to validate() and on to
+    # run_semantic_checks() so no direct print() calls reach stdout — this is
+    # thread-safe (no process-wide redirection).
+    _tls_errors().clear()
+    _tls_warnings().clear()
+    _tls.suppress_print = True
+    try:
+        validate(
+            path,
+            strict=strict,
+            no_semantic=no_semantic,
+            isv_prefix=isv_prefix,
+            _suppress_print=True,
+        )
+        # Mirror the destructive-SQL pass that main() runs after validate() so
+        # library/JSON callers see the complete finding set.
+        try:
+            tree = ET.parse(path)
+            detect_destructive_sql(tree.getroot())
+        except (ET.ParseError, OSError):
+            pass  # parse/file errors already captured by validate() above
+    finally:
+        _tls.suppress_print = False
+
+    findings: list[Finding] = []
+    for msg in _tls_errors():
+        findings.append(Finding(severity="error", message=msg))
+    for msg in _tls_warnings():
+        findings.append(Finding(severity="warning", message=msg))
+    return findings
 
 
 # ── Rule-17: GI OData contract ───────────────────────────────────────────────
@@ -3293,6 +3473,7 @@ def main():
     strict = "--strict" in sys.argv
     no_semantic = "--no-semantic" in sys.argv
     dll_source_only = "--dll-source-only" in sys.argv
+    json_output = "--json" in sys.argv
 
     # Parse --isv-prefix <value>
     isv_prefix = ""
@@ -3313,7 +3494,10 @@ def main():
     args = argv_no_flags
 
     if not args:
-        print("Usage: acumatica-lint [--strict] [--no-semantic] [--isv-prefix PREFIX] [--dll-source-only] <project.xml>")
+        print(
+            "Usage: acumatica-lint [--strict] [--no-semantic] [--isv-prefix PREFIX]"
+            " [--dll-source-only] [--json] <project.xml>"
+        )
         print()
         print("Validates Acumatica customization project XML format.")
         print("  --strict           Enable additional warnings for best practices")
@@ -3321,6 +3505,7 @@ def main():
         print("  --isv-prefix NAME  Enforce ISV prefix on Graph ClassNames (e.g. AO)")
         print("  --dll-source-only  Run ONLY the DLL-source plugin checks")
         print("                     (debug aid — skips XML/Graph/semantic checks)")
+        print("  --json             Emit findings as JSON array on stdout (no color)")
         sys.exit(1)
 
     path = args[0]
@@ -3329,9 +3514,35 @@ def main():
     # AAR-2026-04-17). Debug aid; skips XML/Graph/semantic checks for a
     # fast, focused run against src/{DllName}/**/*.cs.
     if dll_source_only:
-        print(f"Scanning DLL sources for: {path}")
-        print("=" * 60)
-        validate_dll_source_references(path, strict=strict)
+        _tls_errors().clear()
+        _tls_warnings().clear()
+        if not json_output:
+            print(f"Scanning DLL sources for: {path}")
+            print("=" * 60)
+        _tls.suppress_print = json_output  # suppress prints in --json mode
+        try:
+            # Pre-validate that path/XML is readable before handing to the
+            # DLL-source scanner (which does its own ET.parse and would raise
+            # OSError/ET.ParseError as unhandled exceptions in --json mode).
+            if not Path(path).exists():
+                error(f"File not found: {path}")
+            else:
+                try:
+                    ET.parse(path)
+                except ET.ParseError as exc:
+                    error(f"XML parse error: {exc}")
+                else:
+                    validate_dll_source_references(path, strict=strict)
+        finally:
+            _tls.suppress_print = False
+        if json_output:
+            dll_findings: list[Finding] = []
+            for msg in _tls_errors():
+                dll_findings.append(Finding(severity="error", message=msg))
+            for msg in _tls_warnings():
+                dll_findings.append(Finding(severity="warning", message=msg))
+            print(json.dumps([asdict(f) for f in dll_findings], indent=2))
+            sys.exit(1 if any(f.severity == "error" for f in dll_findings) else 0)
         print("=" * 60)
         if errors:
             print(f"{RED}FAILED — {len(errors)} error(s), {len(warnings)} warning(s){RESET}")
@@ -3341,6 +3552,18 @@ def main():
         else:
             print(f"{GREEN}PASSED — no issues found{RESET}")
         sys.exit(0)
+
+    # --json mode (non-dll-source): use lint() which suppresses all print output.
+    if json_output:
+        findings = lint(
+            path,
+            strict=strict,
+            no_semantic=no_semantic,
+            isv_prefix=isv_prefix,
+        )
+        print(json.dumps([asdict(f) for f in findings], indent=2))
+        has_errors = any(f.severity == "error" for f in findings)
+        sys.exit(1 if has_errors else 0)
 
     print(f"Validating: {path}")
     if isv_prefix:

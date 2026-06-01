@@ -17,8 +17,9 @@ AcuOps: https://acuops.com.
 Built by Studio B (https://studiob.ai). Apache 2.0 licensed.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
+from .validate import Finding, lint
 from .validate import main as validate_main
 
-__all__ = ["__version__", "validate_main"]
+__all__ = ["__version__", "validate_main", "Finding", "lint"]
