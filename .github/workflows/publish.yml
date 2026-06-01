@@ -10,22 +10,25 @@ name: Publish to PyPI
 #   Environment:  pypi-publish
 #
 # Triggers:
-#   - release: published — primary path (used for v0.1.0)
-#   - push: tags v*       — fallback path
+#   - release: published — the publish path. `gh release create vX.Y.Z` (or the
+#                           Releases UI) fires this exactly once per release
+#                           (used for v0.1.0 and v0.2.0).
 #   - workflow_dispatch   — manual smoke test of OIDC; PyPI rejects same-version
 #                           re-uploads with HTTP 400 'File already exists' which
 #                           is the success signal for the OIDC TOKEN-MINT step.
 #                           If OIDC config is broken we'd see 'invalid-publisher'
 #                           before the upload attempt.
 #
+# A `push: tags v*` trigger was REMOVED 2026-06-01: `gh release create` makes a
+# tag AND publishes a release, so both triggers fired two concurrent publish
+# runs per release — one uploaded, the other failed on the benign duplicate
+# (HTTP 400 'File already exists'). `release: published` alone fires once.
+#
 # See https://docs.pypi.org/trusted-publishers/ for the PyPI-side setup.
 
 on:
   release:
     types: [published]
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
 
 jobs:
