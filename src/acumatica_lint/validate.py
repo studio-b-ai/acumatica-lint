@@ -139,6 +139,14 @@ class _ThreadLocalList:
     def __getitem__(self, idx):
         return self._list()[idx]
 
+    def __eq__(self, other):
+        if isinstance(other, _ThreadLocalList):
+            return self._list() == other._list()
+        return self._list() == other
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
 
 # Module-level names that gi-lint (and users) access as ``_v.errors`` /
 # ``_v.warnings``.  These are real list-like objects, not descriptors, so
@@ -3513,7 +3521,18 @@ def main():
             print("=" * 60)
         _tls.suppress_print = json_output  # suppress prints in --json mode
         try:
-            validate_dll_source_references(path, strict=strict)
+            # Pre-validate that path/XML is readable before handing to the
+            # DLL-source scanner (which does its own ET.parse and would raise
+            # OSError/ET.ParseError as unhandled exceptions in --json mode).
+            if not Path(path).exists():
+                error(f"File not found: {path}")
+            else:
+                try:
+                    ET.parse(path)
+                except ET.ParseError as exc:
+                    error(f"XML parse error: {exc}")
+                else:
+                    validate_dll_source_references(path, strict=strict)
         finally:
             _tls.suppress_print = False
         if json_output:
