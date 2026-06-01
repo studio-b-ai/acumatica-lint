@@ -14,15 +14,14 @@ Covers:
 import json
 import subprocess
 import sys
-import threading
 import textwrap
+import threading
 from pathlib import Path
 
 import pytest
 
 import acumatica_lint.validate as _v
 from acumatica_lint import Finding, lint
-
 
 # ---------------------------------------------------------------------------
 # XML fixture helpers
