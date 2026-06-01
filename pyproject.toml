@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "acumatica-lint"
-version = "0.1.0"
+version = "0.2.0"
 description = "Free, open-source linter for Acumatica customization projects. The full pipeline is AcuOps."
 readme = "README.md"
 requires-python = ">=3.10"
