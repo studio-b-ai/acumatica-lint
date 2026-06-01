@@ -321,3 +321,81 @@ def test_lint_gi_block_suppresses_print_clean(capsys):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == ""
+
+
+# ---------------------------------------------------------------------------
+# Codex P2 regressions — fixes for findings from 2026-06-01 review
+# ---------------------------------------------------------------------------
+
+def test_xml_declaration_stripped_before_wrapping():
+    """A GI block with a leading <?xml?> declaration must NOT raise GILintParseError.
+
+    Placing <?xml …?> inside <Customization> causes a parse error ('not at
+    start of entity'). lint_gi_block() must strip the declaration before
+    wrapping (codex P2-1, 2026-06-01).
+    """
+    gi_with_decl = '<?xml version="1.0" encoding="UTF-8"?>\n' + _CLEAN_GI
+    # Must NOT raise — should return normally
+    findings = lint_gi_block(gi_with_decl)
+    assert isinstance(findings, list)
+
+
+def test_xml_declaration_stripped_findings_match():
+    """Stripping the XML declaration must not change the findings vs. no-decl."""
+    without_decl = lint_gi_block(_CLEAN_GI)
+    with_decl = lint_gi_block('<?xml version="1.0" encoding="UTF-8"?>\n' + _CLEAN_GI)
+    # Findings (if any) should be the same
+    assert without_decl == with_decl
+
+
+def test_exported_row_layout_modern_format_check():
+    """An exported GI block in data-set/GIDesign/row format with missing modern attrs
+    must produce an error (codex P2-2, 2026-06-01).
+
+    Real Acumatica exports use <data-set><GIDesign><row Name="..." .../></GIDesign></data-set>.
+    validate_gi_modern_format must check the row's attributes too, not just the
+    GIDesign container element (which has no attrs in the exported format).
+    """
+    exported_legacy = textwrap.dedent("""\
+        <GenericInquiryScreen>
+          <data-set>
+            <GIDesign>
+              <row Name="ExportedLegacy" ExposeViaOData="0" />
+            </GIDesign>
+          </data-set>
+        </GenericInquiryScreen>
+    """)
+    findings = lint_gi_block(exported_legacy)
+    errors = [f for f in findings if f.severity == "error"]
+    assert errors, (
+        f"Expected modern-format error for exported data-set/GIDesign/row layout; got: {findings}"
+    )
+    assert any("24.208" in f.message or "modern" in f.message.lower() for f in errors), (
+        f"Error should mention 24.208 modern attrs; got: {[f.message[:80] for f in errors]}"
+    )
+
+
+def test_exported_row_layout_clean_passes():
+    """An exported GI block in data-set/GIDesign/row format with modern attrs must pass."""
+    exported_clean = textwrap.dedent("""\
+        <GenericInquiryScreen>
+          <data-set>
+            <GIDesign>
+              <row Name="ExportedClean" ExposeViaOData="0"
+                   PrimaryScreenIDNew="SB401700"
+                   ShowDeletedRecords="False" ShowArchivedRecords="False"
+                   NotesAndFilesTable="" MLDetectionEnabled="False"
+                   SkipEmptyGroups="False"
+              />
+            </GIDesign>
+          </data-set>
+        </GenericInquiryScreen>
+    """)
+    findings = lint_gi_block(exported_clean)
+    modern_errors = [
+        f for f in findings
+        if f.severity == "error" and ("24.208" in f.message or "modern" in f.message.lower())
+    ]
+    assert not modern_errors, (
+        f"Clean exported-layout GI should not trigger modern-format errors; got: {modern_errors}"
+    )

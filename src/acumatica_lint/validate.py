@@ -742,9 +742,17 @@ def lint_gi_block(gi_xml: str) -> "list[Finding]":
             for f in findings:
                 print(f.severity, f.message)
     """
+    # Strip any leading XML declaration (<?xml …?>) before wrapping.
+    # The declaration is valid at the start of a standalone document but
+    # becomes invalid when the string is embedded inside <Customization>.
+    # xml parsers reject "XML or text declaration not at start of entity"
+    # — a GILintParseError on a documented valid paste format would be a
+    # confusing false failure (codex P2, 2026-06-01).
+    stripped = re.sub(r'^\s*<\?xml[^?]*\?>\s*', '', gi_xml, count=1, flags=re.IGNORECASE)
+
     # Wrap so that the validators' `.//` findall paths work exactly as they
     # do when processing a full project.xml (where root is <Customization>).
-    wrapped = f'<Customization level="0">{gi_xml}</Customization>'
+    wrapped = f'<Customization level="0">{stripped}</Customization>'
 
     # Parse with defusedxml — entity expansion is disabled.
     # This is a SECURITY REQUIREMENT: the caller is a public, credential-free
@@ -999,10 +1007,24 @@ def validate_gi_modern_format(root):
 
     legacy_count = 0
     for gi_block in gi_blocks:
-        gi_design = gi_block.find("GIDesign")
+        # Two layouts in the wild:
+        #   Simplified (project.xml / gi-lint pastes):
+        #     <GenericInquiryScreen><GIDesign Name="X" PrimaryScreenIDNew="..." /></...>
+        #   Exported (real Acumatica data-set dump):
+        #     <GenericInquiryScreen><data-set><GIDesign><row Name="X" .../></GIDesign></data-set>
+        # Fall back to a deep find (.//GIDesign) so the exported layout is checked too
+        # (codex P2, 2026-06-01).
+        _gi_design_direct = gi_block.find("GIDesign")
+        gi_design = _gi_design_direct if _gi_design_direct is not None else gi_block.find(".//GIDesign")
         if gi_design is None:
-            # No GIDesign row — can't check
+            # No GIDesign element anywhere — can't check
             continue
+        # For the simplified layout, attrs live on gi_design itself.
+        # For the exported layout, attrs live on child <row> elements — check them too.
+        # Collect all candidate elements that might carry the modern attrs.
+        candidates = [gi_design] + list(gi_design.findall("row"))
+        # Use the candidate with the most attributes (the one that actually carries Name etc.)
+        gi_design = max(candidates, key=lambda e: len(e.attrib))
         name = gi_design.get("Name", "(unnamed)")
         missing_attrs = _GI_REQUIRED_MODERN_ATTRS - set(gi_design.attrib.keys())
         if missing_attrs:
