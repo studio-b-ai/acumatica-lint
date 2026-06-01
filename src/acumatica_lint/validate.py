@@ -45,6 +45,8 @@ import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+import defusedxml.ElementTree as defused_ET
+
 RED = "\033[91m"
 YELLOW = "\033[93m"
 GREEN = "\033[92m"
@@ -69,6 +71,16 @@ class Finding:
     severity: str  # "error" | "warning"
     message: str
     category: "str | None" = None
+
+
+class GILintParseError(ValueError):
+    """Raised by ``lint_gi_block()`` when the input XML cannot be parsed.
+
+    The input is a raw ``<GenericInquiryScreen>`` block string.  A
+    ``GILintParseError`` means the input is not well-formed XML; callers
+    should surface this as a user-facing validation error rather than
+    catching it silently.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -684,6 +696,100 @@ def lint(
     return findings
 
 
+# ---------------------------------------------------------------------------
+# Public GI-block API — lint a bare <GenericInquiryScreen> snippet
+# ---------------------------------------------------------------------------
+
+
+def lint_gi_block(gi_xml: str) -> "list[Finding]":
+    """Lint a bare ``<GenericInquiryScreen>`` XML block.
+
+    Designed for web endpoints and interactive tools that accept a pasted
+    GI block rather than a full on-disk ``project.xml`` file.
+
+    Security: the input is parsed with ``defusedxml`` — entity expansion is
+    disabled, protecting against XML-bomb (billion-laughs) payloads.  A
+    ``GILintParseError`` is raised (not returned) when the input is
+    not well-formed XML; callers must handle it explicitly.
+
+    Exactly six GI-specific validators are run — the same set that
+    ``gi-lint`` (the public web linter) uses.  The full ``validate()``
+    suite is intentionally *not* invoked because it emits findings such as
+    "No <Graph> elements" and "missing product-version" that are irrelevant
+    for a bare GI snippet.
+
+    Args:
+        gi_xml: A string containing a ``<GenericInquiryScreen>`` XML block.
+                May include or omit an ``<?xml …?>`` processing instruction.
+                Must NOT already be wrapped in ``<Customization>``.
+
+    Returns:
+        A list of :class:`Finding` objects.  Empty list means the block
+        passes all six checks.
+
+    Raises:
+        GILintParseError: When *gi_xml* is not well-formed XML.
+
+    Example::
+
+        from acumatica_lint import lint_gi_block, GILintParseError
+
+        try:
+            findings = lint_gi_block(gi_block_string)
+        except GILintParseError as exc:
+            print(f"XML parse error: {exc}")
+        else:
+            for f in findings:
+                print(f.severity, f.message)
+    """
+    # Strip any leading XML declaration (<?xml …?>) before wrapping.
+    # The declaration is valid at the start of a standalone document but
+    # becomes invalid when the string is embedded inside <Customization>.
+    # xml parsers reject "XML or text declaration not at start of entity"
+    # — a GILintParseError on a documented valid paste format would be a
+    # confusing false failure (codex P2, 2026-06-01).
+    stripped = re.sub(r'^\s*<\?xml[^?]*\?>\s*', '', gi_xml, count=1, flags=re.IGNORECASE)
+
+    # Wrap so that the validators' `.//` findall paths work exactly as they
+    # do when processing a full project.xml (where root is <Customization>).
+    wrapped = f'<Customization level="0">{stripped}</Customization>'
+
+    # Parse with defusedxml — entity expansion is disabled.
+    # This is a SECURITY REQUIREMENT: the caller is a public, credential-free
+    # web endpoint that accepts untrusted XML; stdlib ET.fromstring is an
+    # XML-bomb vector.
+    try:
+        root = defused_ET.fromstring(wrapped)
+    except Exception as exc:
+        raise GILintParseError(str(exc)) from exc
+
+    # Dummy file path used by validators that scan src/ directory trees for
+    # .cs plugin files.  A non-existent path correctly no-ops those walks —
+    # src/ directory checks are irrelevant for a bare inline GI block.
+    _dummy_path = Path("/nonexistent/gi-lint-block")
+
+    # Clear this thread's findings buffers and suppress all print output.
+    _tls_errors().clear()
+    _tls_warnings().clear()
+    _tls.suppress_print = True
+    try:
+        validate_gi_modern_format(root)
+        validate_giwhere_condition_vocabulary(root, raw_xml=wrapped)
+        validate_giwhere_operator_attribute_typo(root)
+        validate_sitemap_no_orphans(root)
+        validate_gi_grant_required_in_xml(root, file_path=_dummy_path)
+        validate_gi_odata_contract(root, file_path=_dummy_path)
+    finally:
+        _tls.suppress_print = False
+
+    findings: list[Finding] = []
+    for msg in _tls_errors():
+        findings.append(Finding(severity="error", message=msg))
+    for msg in _tls_warnings():
+        findings.append(Finding(severity="warning", message=msg))
+    return findings
+
+
 # ── Rule-17: GI OData contract ───────────────────────────────────────────────
 # CLAUDE.md rule #17: every <GenericInquiryScreen ExposeViaOData="1"> must have
 # its ScreenID listed in a GI_SCREENS_REQUIRING_GRANT array inside a
@@ -901,10 +1007,24 @@ def validate_gi_modern_format(root):
 
     legacy_count = 0
     for gi_block in gi_blocks:
-        gi_design = gi_block.find("GIDesign")
+        # Two layouts in the wild:
+        #   Simplified (project.xml / gi-lint pastes):
+        #     <GenericInquiryScreen><GIDesign Name="X" PrimaryScreenIDNew="..." /></...>
+        #   Exported (real Acumatica data-set dump):
+        #     <GenericInquiryScreen><data-set><GIDesign><row Name="X" .../></GIDesign></data-set>
+        # Fall back to a deep find (.//GIDesign) so the exported layout is checked too
+        # (codex P2, 2026-06-01).
+        _gi_design_direct = gi_block.find("GIDesign")
+        gi_design = _gi_design_direct if _gi_design_direct is not None else gi_block.find(".//GIDesign")
         if gi_design is None:
-            # No GIDesign row — can't check
+            # No GIDesign element anywhere — can't check
             continue
+        # For the simplified layout, attrs live on gi_design itself.
+        # For the exported layout, attrs live on child <row> elements — check them too.
+        # Collect all candidate elements that might carry the modern attrs.
+        candidates = [gi_design] + list(gi_design.findall("row"))
+        # Use the candidate with the most attributes (the one that actually carries Name etc.)
+        gi_design = max(candidates, key=lambda e: len(e.attrib))
         name = gi_design.get("Name", "(unnamed)")
         missing_attrs = _GI_REQUIRED_MODERN_ATTRS - set(gi_design.attrib.keys())
         if missing_attrs:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "acumatica-lint"
-version = "0.2.0"
+version = "0.3.0"
 description = "Free, open-source linter for Acumatica customization projects. The full pipeline is AcuOps."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -40,6 +40,10 @@ dependencies = [
     # PyYAML powers the acuops.yaml ISV co-publish allowlist parsing.
     # All other validators are stdlib-only.
     "pyyaml>=6.0",
+    # defusedxml is required by lint_gi_block() — the public web endpoint
+    # accepts untrusted GI XML pastes; stdlib ET.fromstring is an XML-bomb
+    # vector. defusedxml disables entity expansion and other XXE attack vectors.
+    "defusedxml>=0.7",
 ]
 
 [project.optional-dependencies]
