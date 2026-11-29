@@ -1,0 +1,46 @@
+# Temporary probe for plan-v2 control c4 (GO NATIVE). DO NOT MERGE.
+# After the repo default flip (read + can_approve=false), a job with no permissions
+# block must NOT be able to create a check run; a job that declares checks: write can.
+name: c4 token probe (temporary)
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/c4-token-probe.yml'
+
+jobs:
+  undeclared:
+    name: 'c4 probe / undeclared (expect 403)'
+    runs-on: ubuntu-latest
+    steps:
+      - name: POST a check run with the default token
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          code=$(curl -sS -o body.json -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/check-runs" \
+            -d "{\"name\":\"c4-probe-undeclared\",\"head_sha\":\"$SHA\",\"status\":\"completed\",\"conclusion\":\"neutral\"}")
+          echo "C4_RESULT undeclared http=$code message=$(jq -r '.message // "-"' body.json)"
+          test "$code" = "403"
+
+  declared:
+    name: 'c4 probe / declared checks:write (expect 201)'
+    runs-on: ubuntu-latest
+    permissions:
+      checks: write
+    steps:
+      - name: POST a check run with a declared checks:write token
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          code=$(curl -sS -o body.json -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/check-runs" \
+            -d "{\"name\":\"c4-probe-declared\",\"head_sha\":\"$SHA\",\"status\":\"completed\",\"conclusion\":\"neutral\"}")
+          echo "C4_RESULT declared http=$code app=$(jq -r '.app.slug // "-"' body.json)"
+          test "$code" = "201"
